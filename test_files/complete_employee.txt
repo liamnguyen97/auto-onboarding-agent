@@ -1,0 +1,9 @@
+Name: Nguyễn Văn Liam
+DOB: 15/03/1990
+Email: [email protected]
+Phone: +84 912 345 678
+Position: Senior AI Engineer
+Department: Engineering
+Start Date: 01/03/2024
+Manager: Aaron Paulus
+Employee ID: EH2024001
