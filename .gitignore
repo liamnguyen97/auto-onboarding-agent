@@ -25,6 +25,8 @@ dist/
 # Environment
 .env
 .env.local
+.env.*
+!backend/.env.example
 
 # OS
 .DS_Store

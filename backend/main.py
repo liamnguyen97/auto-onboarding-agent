@@ -16,6 +16,7 @@ load_dotenv()
 # Import agents
 from app.agent import MultiTurnOnboardingAgent
 from app.agent_llm import MultiTurnOnboardingAgentLLM
+from app.models.agui_events import EventBuilder
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -128,6 +129,9 @@ async def chat(request: ChatMessageRequest):
     message = request.message
     file_id = request.file_id
 
+    # Generate run_id for this request
+    run_id = str(uuid.uuid4())
+
     # Get file content if file_id provided
     file_content = None
     if file_id and file_id in uploaded_files:
@@ -136,20 +140,36 @@ async def chat(request: ChatMessageRequest):
     async def event_stream():
         """Generate SSE events from agent"""
         try:
+            # Emit RUN_STARTED
+            event_builder = EventBuilder(run_id=run_id, thread_id=thread_id)
+            run_started = event_builder.run_started(
+                metadata={"has_file": file_content is not None}
+            )
+            yield f"data: {json.dumps(run_started, ensure_ascii=False)}\n\n"
+
+            # Process message with agent
             async for event in agent.process_message(
-                thread_id=thread_id, message=message, file_content=file_content
+                thread_id=thread_id,
+                message=message,
+                file_content=file_content,
+                run_id=run_id,
             ):
                 # Format as SSE
                 event_data = json.dumps(event, ensure_ascii=False)
                 yield f"data: {event_data}\n\n"
 
-            # Send completion event
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            # Emit RUN_FINISHED
+            event_builder = EventBuilder(run_id=run_id, thread_id=thread_id)
+            run_finished = event_builder.run_finished(metadata={})
+            yield f"data: {json.dumps(run_finished, ensure_ascii=False)}\n\n"
 
         except Exception as e:
-            # Send error event
-            error_event = {"type": "error", "message": str(e)}
-            yield f"data: {json.dumps(error_event)}\n\n"
+            # Send RUN_ERROR event
+            event_builder = EventBuilder(run_id=run_id, thread_id=thread_id)
+            run_error = event_builder.run_error(
+                error=str(e), error_type=type(e).__name__, recoverable=False
+            )
+            yield f"data: {json.dumps(run_error, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_stream(),

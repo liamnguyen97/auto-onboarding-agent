@@ -5,6 +5,12 @@ Dự án này là một **trợ lý onboarding nhân sự** có khả năng đ�
 
 Mục tiêu chính là **giảm ma sát khi onboarding**: không bắt người dùng tự điền lại toàn bộ, không từ chối file thiếu dữ liệu, mà hướng dẫn thu thập thiếu sót một cách tự nhiên.
 
+Điểm thiết kế quan trọng: **UI được cập nhật theo event** qua **Server-Sent Events (SSE)**, sử dụng **AG-UI Protocol** (vocabulary event chuẩn hoá) để:
+- Stream nội dung chat (`TEXT_MESSAGE_CONTENT`)
+- Đồng bộ state UI (snapshot + JSON Patch delta: `STATE_SNAPSHOT`, `STATE_DELTA`)
+- Quan sát lifecycle run/step/tool (`RUN_*`, `STEP_*`, `TOOL_CALL_*`)
+- Chặn luồng để xin xác nhận người dùng (`INTERRUPT`)
+
 ## 2. Bài toán giải quyết
 Trong quy trình onboarding, dữ liệu thường:
 - Thiếu trường bắt buộc (DOB, Phone, …)
@@ -41,8 +47,10 @@ backend/          # FastAPI
     agent.py      # Agent rule-based
     agent_llm.py  # Agent LLM
     llm_agent.py  # Wrapper gọi OpenAI
+    tools/        # Wrapper emit TOOL_CALL_* events
     models/
       field_config.py
+      agui_events.py  # Event types + EventBuilder + helpers (JSON Patch)
     utils/
       parser.py   # Parse file + generate ID
       mock_api.py # Mock submit
@@ -50,7 +58,8 @@ backend/          # FastAPI
 frontend/         # Next.js + React
   app/onboarding/ # Trang chính
   components/     # Chat, Form, Progress
-  lib/api.ts      # API client (SSE)
+  lib/api.ts      # API client + SSE parser + AgentEvent types
+  lib/state-manager.ts # JSON Patch utilities (RFC 6902)
 ```
 
 ## 5. Dữ liệu & cấu hình trường
@@ -78,14 +87,24 @@ Mỗi trường có:
 - Trả về `file_id`
 
 ### 6.2 Chat multi-turn
-`POST /chat` (SSE stream)
-- Client gửi `thread_id`, `message`, `file_id`
-- Agent trả về luồng sự kiện:
-  - `text`: nội dung chat
-  - `form_field`: cập nhật form
-  - `progress`: tiến độ
-  - `done`
-  - (backend còn emit `ready_to_submit` khi form đã điền xong)
+`POST /chat` (SSE stream, `text/event-stream`)
+- Client gửi JSON: `{ thread_id, message, file_id? }`
+- Backend tạo `run_id` cho mỗi request và stream **AG-UI Protocol events** theo format SSE:
+  ```text
+  data: {JSON}\n\n
+  ```
+
+Các event thực sự đang dùng trong codebase hiện tại:
+- **Run lifecycle**: `RUN_STARTED`, `RUN_FINISHED`, (lỗi: `RUN_ERROR`) – do `backend/main.py` emit.
+- **State sync**:
+  - `STATE_SNAPSHOT`: snapshot state ban đầu (hiện chỉ basic agent emit khi `stage == "initial"`).
+  - `STATE_DELTA`: JSON Patch (RFC 6902) để cập nhật `form_data` theo kiểu “progressive fill”.
+- **Steps**: `STEP_STARTED`, `STEP_FINISHED` (vd: `file_parsing`, `missing_detection`, `collect_field_<field>`).
+- **Chat content**: `TEXT_MESSAGE_CONTENT` (agent trả text để render trong khung chat).
+- **Tool visibility (basic agent)**: `TOOL_CALL_START/ARGS/END`, `TOOL_RESULT` cho parse/validate.
+- **Human-in-the-loop**: `INTERRUPT`
+  - `interrupt_type="validation_error"`: input sai → yêu cầu nhập lại
+  - `interrupt_type="approval"`: đã đủ dữ liệu → yêu cầu user review/confirm
 
 ### 6.3 Confirm onboarding
 `POST /confirm-onboarding/{thread_id}`
@@ -97,37 +116,69 @@ Mỗi trường có:
 ### 7.1 Contract tổng quan
 Frontend gọi backend qua HTTP theo 3 phase:
 1. **Upload file**: `POST /upload` để lấy `file_id`
-2. **Chat + stream event**: `POST /chat` trả về **SSE stream** gồm nhiều event JSON để cập nhật UI realtime (chat/progress/form)
+2. **Chat + stream event**: `POST /chat` trả về **SSE stream** gồm nhiều event JSON theo **AG-UI Protocol** để cập nhật UI realtime (chat/form/progress/lifecycle)
 3. **Confirm submit**: `POST /confirm-onboarding/{thread_id}` khi user bấm xác nhận
 
 Các tham số quan trọng:
 - `thread_id`: định danh 1 phiên hội thoại + state machine ở backend. Frontend tạo 1 lần lúc load page (ví dụ `thread-${Date.now()}`).
 - `file_id`: tham chiếu file đã upload, dùng để backend lấy `file_content` cho lần chat đầu tiên.
 
-### 7.2 SSE stream (POST /chat)
-Backend trả `text/event-stream` và mỗi event có dạng:
-```text
-data: {JSON}\\n\\n
+### 7.2 SSE parsing (Frontend)
+`frontend/lib/api.ts` implement `streamChatResponse()` dưới dạng async generator:
+- `fetch(POST /chat)` → lấy `response.body.getReader()`
+- buffer chunk → split theo `\n\n`
+- mỗi message bắt đầu bằng `data: ` → parse JSON → yield event
+- dừng khi gặp `RUN_FINISHED`
+
+### 7.3 AG-UI “State Sync”: snapshot + JSON Patch delta
+AG-UI Protocol coi UI là một state tree, backend có thể:
+- gửi **snapshot đầy đủ** (`STATE_SNAPSHOT`) để khởi tạo state
+- gửi **delta** (`STATE_DELTA`) bằng JSON Patch để update incremental
+
+State shape mà backend basic agent khởi tạo (xem `backend/app/agent.py`):
+- `snapshot.conversation`: `{ stage, current_field_index, missing_fields }`
+- `snapshot.form_data`: map field → `{ name, label, value, filled }`
+- `snapshot.ui`: `{ show_confirm_button, submission_ready }` (hiện chưa được frontend sử dụng trực tiếp)
+
+JSON Patch path dùng để “progressive fill” (xem `backend/app/models/agui_events.py` helper):
+- `/form_data/<field_name>/value`
+- `/form_data/<field_name>/filled`
+
+Ví dụ event delta (rút gọn):
+```json
+{
+  "type": "STATE_DELTA",
+  "run_id": "...",
+  "thread_id": "thread-...",
+  "delta": [
+    { "op": "replace", "path": "/form_data/dob/value", "value": "15/03/1990" },
+    { "op": "replace", "path": "/form_data/dob/filled", "value": true }
+  ]
+}
 ```
 
-Frontend đọc stream bằng `ReadableStream.getReader()`, buffer theo `\\n\\n`, parse JSON sau prefix `data: ` (xem `frontend/lib/api.ts`). Các event quan trọng trong onboarding flow:
-- `text`: append vào khung chat
-- `form_field`: cập nhật một input trong form (progressive fill)
-- `progress`: hiển thị thanh tiến độ và “đang hỏi field nào”
-- `done`: kết thúc một lượt xử lý message (không đồng nghĩa “onboarding đã submit”)
-- `error`: hiển thị lỗi
+Frontend hiện apply delta theo cách “special-case” cho `/form_data/...` trong `frontend/app/onboarding/page.tsx` (function `applyStateDelta()`).
 
-Gợi ý mapping event → UI state (xem `frontend/app/onboarding/page.tsx`):
-- Khi nhận `progress`: set `conversationStage='collecting'` và render `ProgressIndicator`
-- Khi nhận `form_field`: set `formFields[field_name] = {label,value,filled:true}`
-- Khi nhận `done`: set `conversationStage='complete'` và ẩn progress
+### 7.4 Mapping event → UI (Frontend)
+`frontend/app/onboarding/page.tsx` xử lý một subset event:
+- `TEXT_MESSAGE_CONTENT` → append message vào chat
+- `STATE_SNAPSHOT` → init `formFields` (label/value/filled)
+- `STATE_DELTA` → update từng field (tạo cảm giác “điền dần”)
+- `STEP_STARTED` (nếu có `metadata.progress`) → set progress (current/total)
+- `RUN_FINISHED` → reset progress, đánh dấu run xong
+- `INTERRUPT` (approval) → coi như đã sẵn sàng confirm
 
-### 7.3 Submit/Confirm (POST /confirm-onboarding/{thread_id})
+Ghi chú quan trọng theo code hiện tại:
+- UI progress bar chỉ render khi `conversationStage === "collecting"`; hiện tại page chưa set stage này khi vào collection (nên progress UI có thể không hiển thị dù backend có gửi metadata.progress).
+- `currentFieldLabel` cũng chưa được set từ `STEP_STARTED.metadata.field_label`.
+
+### 7.5 Submit/Confirm (POST /confirm-onboarding/{thread_id})
 Sau khi form đã được điền đủ, frontend bật nút `Confirm & Submit Onboarding` và gọi endpoint confirm để “submit” dữ liệu.
 Kết quả trả về gồm `employee_id`, `confirmation_code`, `submitted_at` (mock) để UI hiển thị.
 Lưu ý implementation hiện tại:
 - API confirm trong UI đang gọi hardcode `http://localhost:8000/confirm-onboarding/...` (không dùng `NEXT_PUBLIC_API_URL`).
-- Backend có event `ready_to_submit` nhưng frontend chưa parse/handle event type này; UI đang dựa vào “đã filled đủ các field hiển thị” để bật nút confirm.
+- Frontend bật nút confirm dựa trên `ALL_FIELDS.every(...filled)` trong `frontend/components/OnboardingForm.tsx` (không dựa trực tiếp vào `INTERRUPT` hay `ui.submission_ready`).
+- `employee_id` có thể được backend auto-generate nhưng hiện không hiển thị trong form (frontend form đang hiển thị 8 fields và bỏ `employee_id`).
 
 ## 8. Workflow và diagrams
 ### 8.1 Workflow end-to-end (high level)
@@ -136,25 +187,26 @@ flowchart TD
   A[User mở /onboarding] --> B[Upload .txt]
   B --> C[POST /upload -> file_id]
   C --> D[POST /chat (message='Xử lý file', file_id)]
-  D --> E[Backend parse file_content]
-  E --> F{Thiếu required fields?}
-  F -- Không --> G[Emit form_field cho tất cả field]
-  G --> H[Emit ready_to_submit]
-  F -- Có --> I[Emit form_field cho field có sẵn]
-  I --> J[Emit text + progress + hỏi field thiếu #1]
-  J --> K[User trả lời trong chat]
-  K --> L[POST /chat (message=user_input)]
+  D --> E[Backend emits RUN_STARTED]
+  E --> F[Agent parse file (STEP file_parsing)]
+  F --> G[Agent detect missing (STEP missing_detection)]
+  G --> H[Emit STATE_DELTA fill field có sẵn]
+  H --> I{Thiếu required fields?}
+  I -- Không --> Q[Fill remaining (STATE_DELTA) + INTERRUPT approval]
+  I -- Có --> K[Emit TEXT_MESSAGE_CONTENT + hỏi field thiếu #1]
+  K --> J[User trả lời trong chat]
+  J --> L[POST /chat (message=user_input)]
   L --> M{Validate/Extract OK?}
-  M -- Sai --> N[Emit text (error) + hỏi lại]
-  M -- Đúng --> O[Emit form_field + progress + hỏi field tiếp theo]
+  M -- Sai --> N[Emit INTERRUPT validation_error + TEXT_MESSAGE_CONTENT hỏi lại]
+  M -- Đúng --> O[Emit STATE_DELTA update field + hỏi field tiếp theo]
   O --> P{Đã đủ tất cả required?}
   P -- Chưa --> K
-  P -- Đủ --> Q[Emit form_field fill còn lại (silent)]
-  Q --> H
-  H --> R[User bấm Confirm]
-  R --> S[POST /confirm-onboarding/{thread_id}]
-  S --> T[Mock submit -> confirmation_code]
-  T --> U[UI hiển thị Success]
+  P -- Đủ --> Q
+  Q --> R[RUN_FINISHED]
+  R --> S[User bấm Confirm]
+  S --> T[POST /confirm-onboarding/{thread_id}]
+  T --> U[Mock submit -> confirmation_code]
+  U --> V[UI hiển thị Success]
 ```
 
 ### 8.2 Sequence diagram (frontend-backend)
@@ -172,24 +224,26 @@ sequenceDiagram
   BE-->>FE: { file_id, filename }
 
   FE->>BE: POST /chat {thread_id, message:\"Xử lý file\", file_id}
+  BE-->>FE: data: RUN_STARTED
   BE->>AG: process_message(thread_id, file_content)
   loop SSE events
-    AG-->>BE: event {type:\"text\"|\"form_field\"|\"progress\"}
+    AG-->>BE: event {type:\"TEXT_MESSAGE_CONTENT\"|\"STATE_DELTA\"|\"STEP_*\"|\"TOOL_CALL_*\"|\"INTERRUPT\"}
     BE-->>FE: data: {event}
     FE->>FE: Update chat/progress/form
   end
-  BE-->>FE: data: {type:\"done\"}
+  BE-->>FE: data: RUN_FINISHED
 
   opt Missing fields flow
     U->>FE: Answer missing field
     FE->>BE: POST /chat {thread_id, message:user_input}
+    BE-->>FE: data: RUN_STARTED
     BE->>AG: continue_collection(thread_id, user_input)
     loop SSE events
-      AG-->>BE: event {type:\"text\"|\"form_field\"|\"progress\"}
+      AG-->>BE: event {type:\"TEXT_MESSAGE_CONTENT\"|\"STATE_DELTA\"|\"STEP_*\"|\"INTERRUPT\"}
       BE-->>FE: data: {event}
       FE->>FE: Update chat/progress/form
     end
-    BE-->>FE: data: {type:\"done\"}
+    BE-->>FE: data: RUN_FINISHED
   end
 
   U->>FE: Click \"Confirm & Submit\"
@@ -244,6 +298,9 @@ sequenceDiagram
 - State lưu in-memory (mất nếu restart)
 - File chỉ hỗ trợ `.txt` định dạng đơn giản
 - LLM mode phụ thuộc OpenAI API
+- UI confirm đang hardcode URL backend (không dùng `NEXT_PUBLIC_API_URL`)
+- LLM agent hiện chưa emit `STATE_SNAPSHOT` (frontend sẽ tự tạo field với label mặc định khi nhận `STATE_DELTA`)
+- Progress UI chưa được “wire” đầy đủ (chưa set `conversationStage='collecting'` khi nhận `STEP_STARTED.metadata.progress`)
 
 ## 14. Hướng mở rộng
 - Thêm parser cho PDF/Excel
@@ -271,7 +328,7 @@ Mục tiêu: bạn trả lời được “frontend nhận event gì, cập nh�
 Phase 2: API Contract & SSE (0.5 ngày)
 
 Đọc main.py (line 1) theo thứ tự endpoint: /upload → /chat → /confirm-onboarding/{thread_id} → /state/{thread_id}.
-Ghi lại schema event JSON mà backend emit và frontend consume (text, progress, form_field, done, error, ready_to_submit).
+Ghi lại schema event JSON mà backend emit và frontend consume theo AG-UI (RUN_*, STEP_*, TEXT_MESSAGE_CONTENT, STATE_SNAPSHOT/STATE_DELTA, TOOL_CALL_*, INTERRUPT).
 Mục tiêu: tự vẽ được sequence từ “Upload” đến “Confirm”.
 Phase 3: Core Logic Agent (1 ngày)
 
@@ -294,6 +351,7 @@ Phase 6: Submit & Mock Integration (0.25–0.5 ngày)
 Mục tiêu: bạn biết đâu là mock, đâu là điểm thay bằng API thật.
 Phase 7: Tự tin refactor / mở rộng (ongoing)
 
-Bài tập 1: đồng bộ ready_to_submit vào frontend (enable button theo event thay vì “all fields filled”).
-Bài tập 2: bỏ hardcode confirm URL, dùng NEXT_PUBLIC_API_URL.
-Bài tập 3: persist state (Redis) thay vì in-memory.
+Bài tập 1: wire progress UI theo `STEP_STARTED.metadata.progress` + `metadata.field_label` (set `conversationStage='collecting'`, set `currentFieldLabel`).
+Bài tập 2: enable confirm theo `INTERRUPT` (approval) thay vì chỉ dựa vào “all fields filled”, và cân nhắc hiển thị `employee_id`.
+Bài tập 3: bỏ hardcode confirm URL, dùng `NEXT_PUBLIC_API_URL`.
+Bài tập 4: persist state (Redis) thay vì in-memory.
